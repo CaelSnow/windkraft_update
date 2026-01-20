@@ -43,6 +43,7 @@ from ..data import load_bundeslaender, load_windturbines_with_heights, WindPower
 from ..windturbine import WindTurbineManager
 from ..windturbine.colors import get_power_color
 from ..hardware import get_capabilities, HardwareCapabilities
+from ..rendering.vbo_renderer import VBORenderer
 
 
 # =============================================================================
@@ -51,7 +52,7 @@ from ..hardware import get_capabilities, HardwareCapabilities
 START_YEAR = 1990          # Startjahr der Animation
 END_YEAR = 2025            # Endjahr der Animation
 YEAR_STEP = 5              # Schrittweite (Jahre)
-ANIMATION_SPEED = 1.5      # Sekunden pro Jahr-Schritt (REDUZIERT von 5.0)
+ANIMATION_SPEED = 5.0      # Sekunden pro Jahr-Schritt (schneller!)
 SHADOW_THRESHOLD = 30000   # Schatten nur wenn weniger als 30000 Windraeder
 # =============================================================================
 
@@ -59,37 +60,19 @@ SHADOW_THRESHOLD = 30000   # Schatten nur wenn weniger als 30000 Windraeder
 class Germany3DViewer:
     """Interaktiver 3D-Viewer fuer Deutschland mit Windkraft-Animation."""
     
-    def __init__(self, shading_mode: str = 'gouraud'):
-        """
-        Initialisiert den Viewer.
-        
-        Args:
-            shading_mode: 'gouraud' (Fixed-Function) oder 'phong' (GLSL per-pixel)
-        """
+    def __init__(self):
+        """Initialisiert den Viewer."""
         self.width = WINDOW_WIDTH
         self.height = WINDOW_HEIGHT
-        self.shading_mode = shading_mode
         
         # Pygame und OpenGL initialisieren ZUERST
         self._init_pygame()
         init_opengl()  # OpenGL-Kontext muss vor Hardware-Erkennung existieren!
         setup_projection(self.width, self.height)
         
-        # Phong-Shader initialisieren wenn angefordert
-        self.phong_shader = None
-        self._init_shading()
-        
         # Hardware-Erkennung (nutzt den existierenden OpenGL-Kontext)
         self.capabilities: HardwareCapabilities = get_capabilities()
         self.capabilities.print_summary()
-        
-        # Shading-Modus Info ausgeben
-        if self.shading_mode == 'phong' and self.phong_shader:
-            print(f"\n  🎨 Shading-Modus: PHONG (Per-Pixel GLSL)")
-        else:
-            print(f"\n  🎨 Shading-Modus: GOURAUD (Fixed-Function)")
-            if self.shading_mode == 'phong':
-                print(f"      ⚠ Phong nicht verfügbar, Fallback zu Gouraud")
         
         # Kamera
         self.camera = Camera()
@@ -100,6 +83,10 @@ class Germany3DViewer:
         self.wind_turbines = WindTurbineManager()
         self.wind_statistics = WindPowerStatistics()
         self.show_turbines = True
+        
+        # VBO Renderer (für GPU-Beschleunigung)
+        self.vbo_renderer: VBORenderer = None
+        self.use_vbo_rendering = False
         
         # Wende Hardware-Empfehlungen an
         self._apply_hardware_recommendations()
@@ -132,36 +119,6 @@ class Germany3DViewer:
             DOUBLEBUF | OPENGL | RESIZABLE
         )
     
-    def _init_shading(self):
-        """
-        Initialisiert den gewünschten Shading-Modus.
-        
-        Gouraud (Standard): OpenGL Fixed-Function Pipeline
-            - Beleuchtung pro Vertex, dann interpoliert
-            - Schneller, weniger genau bei wenigen Vertices
-            
-        Phong: GLSL Shader für per-Pixel Beleuchtung
-            - Normalen werden interpoliert, Beleuchtung pro Pixel
-            - Bessere Qualität, besonders bei spekularen Highlights
-        """
-        if self.shading_mode == 'phong':
-            try:
-                from ..rendering.shaders import check_shader_support, get_phong_shader
-                
-                if check_shader_support():
-                    self.phong_shader = get_phong_shader()
-                    if self.phong_shader:
-                        # Shader erfolgreich initialisiert
-                        return
-                
-                # Fallback zu Gouraud wenn Shader nicht verfügbar
-                print("  ⚠ Phong-Shader nicht verfügbar, verwende Gouraud")
-                self.shading_mode = 'gouraud'
-                
-            except ImportError as e:
-                print(f"  ⚠ Shader-Module nicht verfügbar: {e}")
-                self.shading_mode = 'gouraud'
-    
     def _load_data(self):
         """Laedt alle Daten."""
         print("\n" + "=" * 60)
@@ -191,6 +148,9 @@ class Germany3DViewer:
         
         # NEU: Initiale Bundesland-Hoehen setzen
         self._update_bundesland_heights()
+        
+        # NEU: VBO-Rendering initialisieren (nur bei GPU)
+        self._init_vbo_rendering()
         
         self._print_controls()
     
@@ -240,6 +200,33 @@ class Germany3DViewer:
         print("    * ESC = Beenden")
         print("=" * 60 + "\n")
     
+    def _init_vbo_rendering(self):
+        """
+        Initialisiert VBO-Rendering wenn GPU verfügbar.
+        
+        VBOs (Vertex Buffer Objects) speichern Vertex-Daten im GPU-Speicher,
+        was deutlich schneller ist als glBegin/glEnd (Immediate Mode).
+        
+        Wird nur bei HIGH/MEDIUM Rendering-Tier aktiviert.
+        """
+        if not self.capabilities.use_vbo_rendering:
+            print("\n  [Rendering] Immediate Mode (glBegin/glEnd) - CPU-basiert")
+            return
+        
+        print("\n  [Rendering] VBO-Modus aktiviert - GPU-beschleunigt")
+        print("    Erstelle VBOs für Bundesländer...")
+        
+        try:
+            self.vbo_renderer = VBORenderer()
+            self.vbo_renderer.build_all(self.bundeslaender)
+            self.use_vbo_rendering = True
+            print("    [OK] VBOs erstellt - GPU-Speicher wird genutzt")
+        except Exception as e:
+            print(f"    [WARNUNG] VBO-Erstellung fehlgeschlagen: {e}")
+            print("    [FALLBACK] Verwende Immediate Mode")
+            self.use_vbo_rendering = False
+            self.vbo_renderer = None
+    
     def _update_bundesland_heights(self):
         """
         Aktualisiert die Bundesland-Hoehen basierend auf dem aktuellen Jahr.
@@ -267,6 +254,23 @@ class Germany3DViewer:
         
         # Turbinen auf neue Bundesland-Hoehen setzen
         self._update_turbine_heights()
+        
+        # VBOs neu erstellen wenn Höhen sich ändern
+        self._rebuild_vbos_if_needed()
+    
+    def _rebuild_vbos_if_needed(self):
+        """
+        Erstellt VBOs neu wenn sich Bundesland-Geometrie geändert hat.
+        
+        Wird bei Höhenänderungen aufgerufen (Jahr-Wechsel in Animation).
+        """
+        if not self.use_vbo_rendering or not self.vbo_renderer:
+            return
+        
+        # VBOs komplett neu erstellen (einfach aber effektiv)
+        # Bei ~16 Bundesländern ist das schnell genug
+        self.vbo_renderer.cleanup()
+        self.vbo_renderer.build_all(self.bundeslaender)
     
     def _update_turbine_heights(self):
         """
@@ -437,13 +441,20 @@ class Germany3DViewer:
         all_bl = sorted_normal + sorted_cities
         render_map_shadows(all_bl, self.camera.rot_y)
         
-        # Erst normale Bundeslaender rendern
-        for bl in sorted_normal:
-            bl.render()
-        
-        # Dann Stadtstaaten rendern (ueber den Loechern)
-        for bl in sorted_cities:
-            bl.render()
+        # === BUNDESLÄNDER RENDERN ===
+        if self.use_vbo_rendering and self.vbo_renderer:
+            # VBO-basiertes Rendering (GPU-beschleunigt)
+            # Rendert alle auf einmal für maximale GPU-Effizienz
+            self.vbo_renderer.render_all()
+        else:
+            # Immediate Mode (CPU-basiert, Fallback)
+            # Erst normale Bundeslaender rendern
+            for bl in sorted_normal:
+                bl.render()
+            
+            # Dann Stadtstaaten rendern (ueber den Loechern)
+            for bl in sorted_cities:
+                bl.render()
         
         # Windraeder (gefiltert nach Jahr) - OPTIMIERT mit Frustum Culling
         if self.show_turbines:
@@ -618,4 +629,13 @@ class Germany3DViewer:
             self._render()
             clock.tick(60)
         
+        # Aufräumen
+        self._cleanup()
         pygame.quit()
+    
+    def _cleanup(self):
+        """Räumt Ressourcen auf (VBOs, etc.)."""
+        if self.vbo_renderer:
+            print("  [Cleanup] VBOs aus GPU-Speicher entfernen...")
+            self.vbo_renderer.cleanup()
+            self.vbo_renderer = None

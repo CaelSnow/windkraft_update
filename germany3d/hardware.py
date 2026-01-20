@@ -96,6 +96,7 @@ class HardwareCapabilities:
     has_tessellation: bool = False        # GL 4.0+
     has_bindless_texture: bool = False    # GL_ARB_bindless_texture
     has_multi_draw_indirect: bool = False # GL 4.3+
+    has_vbo: bool = False                 # GL 1.5+ (Vertex Buffer Objects)
     
     # Empfohlene Einstellungen
     rendering_tier: RenderingTier = RenderingTier.MINIMAL
@@ -105,6 +106,7 @@ class HardwareCapabilities:
     lod_mode: str = "standard"  # standard, aggressive, extreme
     use_frustum_culling: bool = True
     use_instanced_rendering: bool = False
+    use_vbo_rendering: bool = False       # VBO statt glBegin/glEnd
     
     @classmethod
     def detect(cls) -> 'HardwareCapabilities':
@@ -301,6 +303,13 @@ class HardwareCapabilities:
     
     def _derive_capabilities(self):
         """Leitet Fähigkeiten aus OpenGL-Version und Extensions ab."""
+        # VBOs (GL 1.5+ oder ARB_vertex_buffer_object)
+        self.has_vbo = (
+            (self.opengl_major >= 2) or
+            (self.opengl_major == 1 and self.opengl_minor >= 5) or
+            'GL_ARB_vertex_buffer_object' in self.extensions
+        )
+        
         # Instancing (GL 3.1+ oder ARB_draw_instanced)
         self.has_instancing = (
             (self.opengl_major >= 3 and self.opengl_minor >= 1) or
@@ -339,20 +348,26 @@ class HardwareCapabilities:
         
         # Rendering Tier bestimmen
         if self.gpu_vendor == GPUVendor.NVIDIA:
-            if 'RTX' in self.gpu_name or 'GTX 16' in self.gpu_name or 'GTX 20' in self.gpu_name:
+            gpu_upper = self.gpu_name.upper()
+            
+            # HIGH Tier: RTX-Serie, GTX 16/20-Serie, Tesla/Datacenter GPUs (T4, V100, A100, etc.)
+            if any(x in gpu_upper for x in ['RTX', 'GTX 16', 'GTX 20', 'GTX 30', 'GTX 40',
+                                             'TESLA', 'T4', 'V100', 'A100', 'A10', 'A30', 'A40',
+                                             'H100', 'L4', 'L40', 'QUADRO RTX', 'QUADRO P']):
                 self.rendering_tier = RenderingTier.HIGH
-            elif 'GTX 10' in self.gpu_name or 'GTX 9' in self.gpu_name:
+            elif any(x in gpu_upper for x in ['GTX 10', 'GTX 9', 'QUADRO']):
                 self.rendering_tier = RenderingTier.MEDIUM
             else:
-                self.rendering_tier = RenderingTier.LOW
+                self.rendering_tier = RenderingTier.MEDIUM  # NVIDIA ist immer mindestens MEDIUM
                 
         elif self.gpu_vendor == GPUVendor.AMD:
-            if 'RX 6' in self.gpu_name or 'RX 7' in self.gpu_name:
+            gpu_upper = self.gpu_name.upper()
+            if any(x in gpu_upper for x in ['RX 6', 'RX 7', 'MI100', 'MI200', 'MI300', 'INSTINCT']):
                 self.rendering_tier = RenderingTier.HIGH
-            elif 'RX 5' in self.gpu_name or 'Vega' in self.gpu_name:
+            elif any(x in gpu_upper for x in ['RX 5', 'VEGA', 'VII']):
                 self.rendering_tier = RenderingTier.MEDIUM
             else:
-                self.rendering_tier = RenderingTier.LOW
+                self.rendering_tier = RenderingTier.MEDIUM  # AMD ist auch mindestens MEDIUM
                 
         elif self.gpu_vendor == GPUVendor.INTEL:
             if 'Iris' in self.gpu_name or 'Arc' in self.gpu_name:
@@ -374,26 +389,30 @@ class HardwareCapabilities:
             self.use_shadows = True
             self.lod_mode = "standard"
             self.use_instanced_rendering = self.has_instancing
+            self.use_vbo_rendering = self.has_vbo  # VBO für GPU-Beschleunigung
             
         elif self.rendering_tier == RenderingTier.MEDIUM:
             self.max_turbines_recommended = 50000
             self.use_shadows = True
             self.lod_mode = "aggressive"
             self.use_instanced_rendering = self.has_instancing
+            self.use_vbo_rendering = self.has_vbo  # VBO für GPU-Beschleunigung
             
         elif self.rendering_tier == RenderingTier.LOW:
-            # Intel UHD etc. - alle Features aktiviert, LOD hilft bei Performance
+            # Intel UHD etc. - Immediate Mode (glBegin/glEnd) ist oft schneller
             self.max_turbines_recommended = 50000
             self.use_shadows = True
             self.lod_mode = "aggressive"
-            self.use_instanced_rendering = self.has_instancing  # Wenn OpenGL unterstützt
+            self.use_instanced_rendering = False
+            self.use_vbo_rendering = False  # Bleibe bei glBegin/glEnd
             
         else:  # MINIMAL
-            # Auch bei schwächster Hardware - volle Features, aggressives LOD
+            # Schwächste Hardware - glBegin/glEnd, kein VBO
             self.max_turbines_recommended = 50000
             self.use_shadows = True
             self.lod_mode = "aggressive"
-            self.use_instanced_rendering = self.has_instancing
+            self.use_instanced_rendering = False
+            self.use_vbo_rendering = False
         
         # RAM-basierte Anpassungen
         if self.ram_gb < 4:
@@ -414,8 +433,18 @@ class HardwareCapabilities:
         print(f"  GPU Vendor:    {self.gpu_vendor.name}")
         print(f"  OpenGL:        {self.opengl_version}")
         print(f"  GLSL:          {self.glsl_version}")
+        
+        # Warnung wenn Software-Rendering erkannt
+        if self.gpu_vendor == GPUVendor.NONE or 'llvmpipe' in self.gpu_name.lower() or 'mesa' in self.gpu_name.lower():
+            print()
+            print("  ⚠️  WARNUNG: Software-Rendering erkannt!")
+            print("      GPU wird NICHT genutzt. Für GPU-Rendering:")
+            print("      - Prüfe ob GPU-Treiber installiert ist")
+            print("      - Auf Server: Nutze EGL oder VirtualGL")
+        
         print()
         print("  Fähigkeiten:")
+        print(f"    VBOs:             {'✓' if self.has_vbo else '✗'}")
         print(f"    Instancing:       {'✓' if self.has_instancing else '✗'}")
         print(f"    Geometry Shader:  {'✓' if self.has_geometry_shader else '✗'}")
         print(f"    Compute Shader:   {'✓' if self.has_compute_shader else '✗'}")
@@ -426,6 +455,7 @@ class HardwareCapabilities:
         print(f"    Max Turbinen:     {self.max_turbines_recommended:,}")
         print(f"    LOD-Modus:        {self.lod_mode}")
         print(f"    Schatten:         {'Ja' if self.use_shadows else 'Nein'}")
+        print(f"    VBO-Rendering:    {'Ja (GPU)' if self.use_vbo_rendering else 'Nein (CPU)'}")
         print(f"    Instancing:       {'Ja' if self.use_instanced_rendering else 'Nein'}")
     
     def to_dict(self) -> Dict[str, Any]:
